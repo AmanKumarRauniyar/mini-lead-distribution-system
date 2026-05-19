@@ -1,0 +1,121 @@
+// Mini Lead Distribution — PostgreSQL schema
+// Optimized for concurrent allocation, idempotent webhooks, and dashboard queries.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Service — catalog of request types (Service 1, 2, 3)
+// ---------------------------------------------------------------------------
+model Service {
+  id        String   @id @default(cuid())
+  name      String   @unique @db.VarChar(120)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  leads           Lead[]
+  allocationState AllocationState?
+
+  @@index([createdAt(sort: Desc)])
+  @@map("services")
+}
+
+// ---------------------------------------------------------------------------
+// Provider — receives leads; quota enforced in application + check constraints
+// ---------------------------------------------------------------------------
+model Provider {
+  id             String   @id @default(cuid())
+  name           String   @unique @db.VarChar(120)
+  monthlyQuota   Int      @map("monthly_quota")
+  remainingQuota Int      @map("remaining_quota")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  assignments LeadAssignment[]
+
+  @@index([remainingQuota])
+  @@index([createdAt(sort: Desc)])
+  // CHECK constraints: see prisma/sql/postgresql-checks.sql
+  @@map("providers")
+}
+
+// ---------------------------------------------------------------------------
+// Lead — customer service request (one per phone + service)
+// ---------------------------------------------------------------------------
+model Lead {
+  id           String   @id @default(cuid())
+  customerName String   @map("customer_name") @db.VarChar(200)
+  phone        String   @db.VarChar(30)
+  city         String   @db.VarChar(100)
+  description  String   @db.Text
+  serviceId    String   @map("service_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  service     Service          @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  assignments LeadAssignment[]
+
+  /// Same phone cannot submit the same service twice (DB-enforced).
+  @@unique([phone, serviceId], name: "leads_phone_service_unique")
+  @@index([serviceId])
+  @@index([createdAt(sort: Desc)])
+  @@index([phone])
+  @@map("leads")
+}
+
+// ---------------------------------------------------------------------------
+// LeadAssignment — exactly one row per (lead, provider); max 3 per lead in app
+// ---------------------------------------------------------------------------
+model LeadAssignment {
+  id         String   @id @default(cuid())
+  leadId     String   @map("lead_id")
+  providerId String   @map("provider_id")
+  assignedAt DateTime @default(now()) @map("assigned_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  lead     Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  provider Provider @relation(fields: [providerId], references: [id], onDelete: Restrict)
+
+  /// Prevent duplicate provider assignment for the same lead.
+  @@unique([leadId, providerId], name: "lead_assignments_lead_provider_unique")
+  @@index([leadId])
+  @@index([providerId])
+  @@index([assignedAt(sort: Desc)])
+  @@index([providerId, assignedAt(sort: Desc)])
+  @@map("lead_assignments")
+}
+
+// ---------------------------------------------------------------------------
+// AllocationState — persisted round-robin cursor per service
+// ---------------------------------------------------------------------------
+model AllocationState {
+  id                        String   @id @default(cuid())
+  serviceId                 String   @unique @map("service_id")
+  lastAssignedProviderIndex Int      @default(-1) @map("last_assigned_provider_index")
+  createdAt                 DateTime @default(now()) @map("created_at")
+  updatedAt                 DateTime @updatedAt @map("updated_at")
+
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  // CHECK: last_assigned_provider_index >= -1 (see prisma/sql/postgresql-checks.sql)
+  @@map("allocation_states")
+}
+
+// ---------------------------------------------------------------------------
+// WebhookEvent — idempotency ledger for quota reset webhooks
+// ---------------------------------------------------------------------------
+model WebhookEvent {
+  id          String   @id @default(cuid())
+  eventKey    String   @unique @map("event_key") @db.VarChar(255)
+  processedAt DateTime @default(now()) @map("processed_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([processedAt(sort: Desc)])
+  @@map("webhook_events")
+}
